@@ -54,7 +54,50 @@ jobs:
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           MODO_PRUEBA: ${{ github.event_name == 'schedule' && 'no' || inputs.prueba }}
           SOLO_CADENAS: ${{ matrix.c }}
-        run: python -u ${{ matrix.f }}
+        run: |
+          python -u ${{ matrix.f }} || {
+            echo "::warning::${{ matrix.n }} falló; reintento en 3 minutos"
+            sleep 180
+            python -u ${{ matrix.f }}
+          }
+
+  revisar:
+    needs: run
+    if: always() && (github.event_name == 'schedule' || (inputs.prueba == 'no' && inputs.solo == ''))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: dependencias
+        run: pip install -q supabase
+      - name: revisar
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: |
+          python - <<'EOF'
+          import os, re, sys
+          from supabase import create_client
+          url = re.match(r"^(https://[a-z0-9-]+\.supabase\.co)", os.environ["SUPABASE_URL"].strip()).group(1)
+          sb = create_client(url, os.environ["SUPABASE_SECRET_KEY"].strip())
+          filas = sb.rpc("revisar_corridas", {"p_horas": 10}).execute().data or []
+          errores = [f for f in filas if f["nivel"] == "error"]
+          lineas = ["## Revisión de la corrida", ""]
+          if filas:
+              lineas += ["| Cadena | Nivel | Detalle |", "| --- | --- | --- |"]
+              lineas += [f"| {f['cadena']} | {f['nivel']} | {f['mensaje'].replace('|', '/')} |" for f in filas]
+          else:
+              lineas.append("Las 5 cadenas corrieron completas, sin errores ni caídas.")
+          texto = "\n".join(lineas)
+          print(texto)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+              s.write(texto + "\n")
+          for f in filas:
+              tipo = "error" if f["nivel"] == "error" else "warning" if f["nivel"] == "aviso" else "notice"
+              print(f"::{tipo}::{f['cadena']}: {f['mensaje']}")
+          sys.exit(1 if errores else 0)
+          EOF
 
   mantener:
     if: github.event_name == 'schedule'
