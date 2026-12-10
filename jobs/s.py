@@ -12,10 +12,11 @@ DEPARTAMENTOS = {'01': 'Frescos', '02': 'Alimentos Congelados', '03': 'Abarrotes
 LOTE_SUPABASE = 150
 PAUSA_MINIMA_SEG = 2.0
 PAUSA_MAXIMA_SEG = 4.0
-MAX_REINTENTOS = 3
+ESPERAS_RED_SEG = [15, 60, 180, 300]
+EN_GITHUB = os.environ.get('GITHUB_ACTIONS') == 'true'
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'es-SV,es;q=0.9,en;q=0.8'}
 logging.basicConfig(level=logging.INFO, format='%(asctime)s  %(message)s', datefmt='%H:%M:%S', force=True)
-log = logging.getLogger('job')
+log = logging.getLogger('pricepal')
 logging.getLogger('httpx').setLevel(logging.WARNING)
 
 class Descargador:
@@ -24,20 +25,31 @@ class Descargador:
         self.sesion = requests.Session()
         self.sesion.headers.update(HEADERS)
         self.navegador = None
+        self.navegador_fallo = False
+        self.ultimo_error = None
+        self.grave = False
 
     @staticmethod
     def bloqueado(html: str) -> bool:
         return 'item-producto' not in html and 'Página' not in html and ('cf-chl' in html or 'challenge-platform' in html or 'Just a moment' in html)
 
     def _con_navegador(self, url: str) -> Optional[str]:
+        if self.navegador_fallo:
+            return None
         if self.navegador is None:
             log.info('  El sitio bloqueó las peticiones simples → se usará un navegador (Playwright)')
-            subprocess.check_call([sys.executable, '-m', 'pip', 'install', 'playwright', '-q'])
-            subprocess.check_call([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'], stdout=subprocess.DEVNULL)
-            from playwright.sync_api import sync_playwright
-            self._pw = sync_playwright().start()
-            self._browser = self._pw.chromium.launch(headless=True, args=['--no-sandbox'])
-            self.navegador = self._browser.new_page(user_agent=HEADERS['User-Agent'], locale='es-SV')
+            try:
+                subprocess.check_call([sys.executable, '-m', 'pip', 'install', 'playwright', '-q'])
+                subprocess.check_call([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'], stdout=subprocess.DEVNULL)
+                from playwright.sync_api import sync_playwright
+                self._pw = sync_playwright().start()
+                self._browser = self._pw.chromium.launch(headless=True, args=['--no-sandbox'])
+                self.navegador = self._browser.new_page(user_agent=HEADERS['User-Agent'], locale='es-SV')
+            except Exception as e:
+                self.navegador_fallo, self.grave = (True, True)
+                self.ultimo_error = f'bloqueo del sitio y el navegador no pudo iniciar ({e.__class__.__name__})'
+                log.error(f'  No se pudo iniciar el navegador (plan B): {e.__class__.__name__}: {str(e)[:200]}')
+                return None
         self.navegador.goto(url, wait_until='domcontentloaded', timeout=60000)
         try:
             self.navegador.wait_for_selector('li.item-producto', timeout=20000)
@@ -46,32 +58,45 @@ class Descargador:
         return self.navegador.content()
 
     def html(self, url: str) -> Optional[str]:
-        if self.navegador is not None:
+        if self.navegador is not None or self.navegador_fallo:
             return self._con_navegador(url)
-        for intento in range(MAX_REINTENTOS):
+        for espera in ESPERAS_RED_SEG + [None]:
             try:
                 r = self.sesion.get(url, timeout=30)
-                if r.status_code == 200 and (not self.bloqueado(r.text)):
-                    return r.text
-                if r.status_code in (403, 503) or self.bloqueado(r.text):
-                    return self._con_navegador(url)
-                if r.status_code == 429:
-                    time.sleep(45 * (intento + 1))
-                    continue
-                if r.status_code >= 500:
-                    time.sleep(10 * (intento + 1))
-                    continue
-                log.error(f'    HTTP {r.status_code} — {url}')
-                return None
             except requests.exceptions.RequestException as e:
-                log.warning(f'    Error de red ({e.__class__.__name__}) — reintento en 15s')
-                time.sleep(15)
+                self.ultimo_error = f'red ({e.__class__.__name__})'
+                if espera is None:
+                    break
+                log.warning(f'    Error de red ({e.__class__.__name__}) — reintento en {espera}s')
+                time.sleep(espera)
+                continue
+            if r.status_code == 200 and (not self.bloqueado(r.text)):
+                self.ultimo_error = None
+                return r.text
+            if r.status_code == 403 or self.bloqueado(r.text):
+                self.ultimo_error = f'bloqueo del sitio (HTTP {r.status_code})'
+                return self._con_navegador(url)
+            if r.status_code == 429 or r.status_code >= 500:
+                self.ultimo_error = f'HTTP {r.status_code}'
+                if espera is None:
+                    break
+                log.warning(f'    HTTP {r.status_code} sin página de verificación — reintento en {espera}s')
+                time.sleep(espera)
+                continue
+            self.ultimo_error = f'HTTP {r.status_code}'
+            log.error(f'    HTTP {r.status_code} — {url}')
+            return None
+        self.grave = True
+        log.error(f'    Sin respuesta después de {len(ESPERAS_RED_SEG)} reintentos ({self.ultimo_error}) — {url}')
         return None
 
     def cerrar(self):
         if self.navegador is not None:
-            self._browser.close()
-            self._pw.stop()
+            try:
+                self._browser.close()
+                self._pw.stop()
+            except Exception:
+                pass
 
 def pausa():
     time.sleep(random.uniform(PAUSA_MINIMA_SEG, PAUSA_MAXIMA_SEG))
@@ -137,12 +162,12 @@ def sumar(total: dict, r: dict):
             total.setdefault('muestra_errores', []).extend(v[:5 - len(total.get('muestra_errores', []))])
 
 def main():
-    log.info(f'Scraper Súper Selectos v1.0  |  {datetime.now():%Y-%m-%d %H:%M}  |  MODO_PRUEBA={MODO_PRUEBA}')
+    log.info(f'PricePal — Scraper Súper Selectos v1.1  |  {datetime.now():%Y-%m-%d %H:%M}  |  MODO_PRUEBA={MODO_PRUEBA}')
     base = Base() if GUARDAR_EN_SUPABASE else None
     corrida = base.rpc('iniciar_corrida', {'p_cadena': CADENA_ID}) if base else None
     web = Descargador()
     vistos, pendientes, todos, total = (set(), [], [], {})
-    completa = True
+    completa, motivo = (True, None)
 
     def enviar_lote(lote: list):
         for intento in range(2):
@@ -180,6 +205,7 @@ def main():
                 pausa()
                 if html is None:
                     completa = False
+                    motivo = motivo or f"{web.ultimo_error or 'sin respuesta'} en {nombre_depto} pág. {pagina}"
                     break
                 soup = BeautifulSoup(html, 'html.parser')
                 if pagina == 1:
@@ -196,12 +222,27 @@ def main():
                 if pagina % 10 == 0 or pagina == paginas:
                     log.info(f'  [{n}/{len(deptos)}] {nombre_depto}: página {pagina}/{paginas} | {len(vistos) - antes} productos del departamento')
                 pagina += 1
+            if web.grave:
+                log.error(f'  Se detiene la corrida: {motivo}')
+                break
         enviar()
+    except Exception as e:
+        completa = False
+        motivo = f'error inesperado {e.__class__.__name__}: {str(e)[:150]}'
+        log.exception('  Error inesperado')
+        try:
+            enviar()
+        except Exception:
+            pass
     finally:
         web.cerrar()
+    notas = f'{len(vistos)} productos únicos' + ('' if completa else f' · incompleta: {motivo}')
     if base:
-        cierre = base.rpc('cerrar_corrida', {'p_corrida': corrida, 'p_completa': completa and (not MODO_PRUEBA), 'p_notas': f'{len(vistos)} productos únicos'})
-        total['marcados_no_disponibles'] = (cierre or {}).get('marcados_no_disponibles', 0)
+        try:
+            cierre = base.rpc('cerrar_corrida', {'p_corrida': corrida, 'p_completa': completa and (not MODO_PRUEBA), 'p_notas': notas})
+            total['marcados_no_disponibles'] = (cierre or {}).get('marcados_no_disponibles', 0)
+        except Exception as e:
+            log.error(f"  No se pudo cerrar la corrida {corrida} ({e.__class__.__name__}); el monitoreo la mostrará 'sin cerrar'")
     archivo = f'{CADENA_ID}_{datetime.now():%Y%m%d_%H%M}.json'
     with open(archivo, 'w', encoding='utf-8') as f:
         json.dump(todos, f, ensure_ascii=False, indent=1)
@@ -212,6 +253,10 @@ def main():
     if total.get('muestra_errores'):
         log.info(f"    Ejemplos de error: {total['muestra_errores']}")
     log.info(f'  Archivo: {archivo}')
+    if not completa:
+        log.error(f'  CORRIDA INCOMPLETA: {motivo}')
+        if EN_GITHUB and (not MODO_PRUEBA):
+            sys.exit(1)
     return total
 if __name__ == '__main__' or True:
     resultado = main()
