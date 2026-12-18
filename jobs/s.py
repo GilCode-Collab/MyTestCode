@@ -12,6 +12,7 @@ DEPARTAMENTOS = {'01': 'Frescos', '02': 'Alimentos Congelados', '03': 'Abarrotes
 LOTE_SUPABASE = 150
 PAUSA_MINIMA_SEG = 2.0
 PAUSA_MAXIMA_SEG = 4.0
+MINIMO_PRODUCTOS = 2000  # SCRUM-81: menos que esto en una corrida completa = algo anda mal (sitio cambió o bloqueó)
 ESPERAS_RED_SEG = [15, 60, 180, 300]
 EN_GITHUB = os.environ.get('GITHUB_ACTIONS') == 'true'
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'es-SV,es;q=0.9,en;q=0.8'}
@@ -162,12 +163,13 @@ def sumar(total: dict, r: dict):
             total.setdefault('muestra_errores', []).extend(v[:5 - len(total.get('muestra_errores', []))])
 
 def main():
-    log.info(f'PricePal — Scraper Súper Selectos v1.1  |  {datetime.now():%Y-%m-%d %H:%M}  |  MODO_PRUEBA={MODO_PRUEBA}')
+    log.info(f'PricePal — Scraper Súper Selectos v1.2  |  {datetime.now():%Y-%m-%d %H:%M}  |  MODO_PRUEBA={MODO_PRUEBA}')
     base = Base() if GUARDAR_EN_SUPABASE else None
     corrida = base.rpc('iniciar_corrida', {'p_cadena': CADENA_ID}) if base else None
     web = Descargador()
     vistos, pendientes, todos, total = (set(), [], [], {})
     completa, motivo = (True, None)
+    sin_productos = []
 
     def enviar_lote(lote: list):
         for intento in range(2):
@@ -212,7 +214,12 @@ def main():
                     paginas = total_paginas(soup)
                     if MODO_PRUEBA:
                         paginas = min(paginas, 2)
-                for it in leer_productos(soup, nombre_depto):
+                leidos_pagina = leer_productos(soup, nombre_depto)
+                if pagina == 1 and not leidos_pagina:
+                    titulo = soup.title.get_text().strip()[:80] if soup.title else 'sin título'
+                    log.warning(f'    {nombre_depto}: la página 1 no trajo productos (título: "{titulo}", {len(html)} caracteres) — posible cambio del sitio o bloqueo')
+                    sin_productos.append(nombre_depto)
+                for it in leidos_pagina:
                     if it['sku'] not in vistos and it['precio']:
                         vistos.add(it['sku'])
                         pendientes.append(it)
@@ -236,6 +243,9 @@ def main():
             pass
     finally:
         web.cerrar()
+    if completa and (not MODO_PRUEBA) and len(vistos) < MINIMO_PRODUCTOS:
+        completa = False
+        motivo = f'solo {len(vistos)} productos (mínimo {MINIMO_PRODUCTOS})' + (f'; departamentos sin productos: {", ".join(sin_productos)}' if sin_productos else '')
     notas = f'{len(vistos)} productos únicos' + ('' if completa else f' · incompleta: {motivo}')
     if base:
         try:
