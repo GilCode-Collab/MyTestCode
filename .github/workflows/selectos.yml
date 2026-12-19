@@ -1,0 +1,92 @@
+name: selectos
+
+# Súper Selectos corre en un runner propio (la PC del PO) porque Cloudflare bloquea
+# las IP de los servidores de GitHub (SCRUM-81/82). Si la PC está apagada a la hora
+# programada, la corrida espera en cola y se ejecuta al encenderla (hasta 24 h).
+
+on:
+  schedule:
+    - cron: "47 0 * * *"   # 6:47 p. m. hora de El Salvador
+  workflow_dispatch:
+    inputs:
+      prueba:
+        description: "Modo prueba (si / no)"
+        type: choice
+        options: ["si", "no"]
+        default: "si"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selectos
+  cancel-in-progress: false
+
+jobs:
+  s:
+    runs-on: [self-hosted, Windows, selectos]
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: dependencias
+        run: python -m pip install -q requests supabase beautifulsoup4
+      - name: ejecutar
+        working-directory: jobs
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MODO_PRUEBA: ${{ github.event_name == 'schedule' && 'no' || inputs.prueba }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: |
+          python -u s.py
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::warning::Selectos falló; reintento en 3 minutos"
+            Start-Sleep -Seconds 180
+            python -u s.py
+            exit $LASTEXITCODE
+          }
+
+  revisar:
+    needs: s
+    if: always() && (github.event_name == 'schedule' || inputs.prueba == 'no')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: dependencias
+        run: pip install -q supabase
+      - name: revisar
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: |
+          python - <<'PYEOF'
+          import os, re, sys
+          from supabase import create_client
+          url = re.match(r"^(https://[a-z0-9-]+\.supabase\.co)", os.environ["SUPABASE_URL"].strip()).group(1)
+          sb = create_client(url, os.environ["SUPABASE_SECRET_KEY"].strip())
+          filas = [f for f in (sb.rpc("revisar_corridas", {"p_horas": 6}).execute().data or []) if f["cadena"] == "Súper Selectos"]
+          errores = [f for f in filas if f["nivel"] == "error"]
+          lineas = ["## Revisión de Súper Selectos", ""]
+          if filas:
+              lineas += ["| Nivel | Detalle |", "| --- | --- |"]
+              lineas += [f"| {f['nivel']} | {f['mensaje'].replace('|', '/')} |" for f in filas]
+          else:
+              lineas.append("Súper Selectos corrió completa, sin errores ni caídas.")
+          texto = "\n".join(lineas)
+          print(texto)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+              s.write(texto + "\n")
+          for f in filas:
+              tipo = "error" if f["nivel"] == "error" else "warning" if f["nivel"] == "aviso" else "notice"
+              print(f"::{tipo}::{f['cadena']}: {f['mensaje']}")
+          sys.exit(1 if errores else 0)
+          PYEOF

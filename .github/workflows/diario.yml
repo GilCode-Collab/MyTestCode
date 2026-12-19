@@ -11,7 +11,7 @@ on:
         options: ["si", "no"]
         default: "si"
       solo:
-        description: "Solo este trabajo (vacío = todos): p, s, w, m, d"
+        description: "Solo este trabajo (vacío = todos): p, w, m, d (Selectos está en selectos.yml)"
         type: string
         default: ""
 
@@ -28,7 +28,6 @@ jobs:
       matrix:
         include:
           - { n: p, f: p.py, c: "" }
-          - { n: s, f: s.py, c: "" }
           - { n: w, f: v.py, c: walmart_sv }
           - { n: m, f: v.py, c: maxi_despensa_sv }
           - { n: d, f: v.py, c: despensa_don_juan_sv }
@@ -81,14 +80,15 @@ jobs:
           from supabase import create_client
           url = re.match(r"^(https://[a-z0-9-]+\.supabase\.co)", os.environ["SUPABASE_URL"].strip()).group(1)
           sb = create_client(url, os.environ["SUPABASE_SECRET_KEY"].strip())
-          filas = sb.rpc("revisar_corridas", {"p_horas": 10}).execute().data or []
+          # Súper Selectos corre aparte (selectos.yml, runner propio) y se revisa allá
+          filas = [f for f in (sb.rpc("revisar_corridas", {"p_horas": 10}).execute().data or []) if f["cadena"] != "Súper Selectos"]
           errores = [f for f in filas if f["nivel"] == "error"]
           lineas = ["## Revisión de la corrida", ""]
           if filas:
               lineas += ["| Cadena | Nivel | Detalle |", "| --- | --- | --- |"]
               lineas += [f"| {f['cadena']} | {f['nivel']} | {f['mensaje'].replace('|', '/')} |" for f in filas]
           else:
-              lineas.append("Las 5 cadenas corrieron completas, sin errores ni caídas.")
+              lineas.append("Las 4 cadenas corrieron completas, sin errores ni caídas.")
           texto = "\n".join(lineas)
           print(texto)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
@@ -107,4 +107,6 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/diario.yml/enable"
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/diario.yml/enable"
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/selectos.yml/enable" || true
