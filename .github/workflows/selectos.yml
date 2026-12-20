@@ -31,11 +31,19 @@ jobs:
         shell: powershell
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
+      # Python instalado en la PC "para todos los usuarios" (setup-python no puede instalarlo
+      # con la cuenta del servicio). Las librerías van en un entorno propio que se reutiliza.
       - name: dependencias
-        run: python -m pip install -q requests supabase beautifulsoup4
+        run: |
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw "No se encontró Python. Instala Python 3.14 para todos los usuarios y reinicia el servicio del runner (ver GUIA_RUNNER_SELECTOS.md)." }
+          python --version
+          $venv = Join-Path $env:RUNNER_WORKSPACE "venv-selectos"
+          if (-not (Test-Path "$venv\Scripts\python.exe")) {
+            python -m venv $venv
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & "$venv\Scripts\python.exe" -m pip install -q --disable-pip-version-check --upgrade requests supabase beautifulsoup4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: ejecutar
         working-directory: jobs
         env:
@@ -45,11 +53,12 @@ jobs:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: |
-          python -u s.py
+          $py = Join-Path $env:RUNNER_WORKSPACE "venv-selectos\Scripts\python.exe"
+          & $py -u s.py
           if ($LASTEXITCODE -ne 0) {
             Write-Output "::warning::Selectos falló; reintento en 3 minutos"
             Start-Sleep -Seconds 180
-            python -u s.py
+            & $py -u s.py
             exit $LASTEXITCODE
           }
 
