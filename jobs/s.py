@@ -41,11 +41,25 @@ class Descargador:
             log.info('  El sitio bloqueó las peticiones simples → se usará un navegador (Playwright)')
             try:
                 subprocess.check_call([sys.executable, '-m', 'pip', 'install', 'playwright', '-q'])
-                subprocess.check_call([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'], stdout=subprocess.DEVNULL)
                 from playwright.sync_api import sync_playwright
                 self._pw = sync_playwright().start()
-                self._browser = self._pw.chromium.launch(headless=True, args=['--no-sandbox'])
-                self.navegador = self._browser.new_page(user_agent=HEADERS['User-Agent'], locale='es-SV')
+                self._browser = None
+                # SCRUM-82: en la PC del runner se usa el Chrome o Edge instalado (un navegador real);
+                # si no hay, el Chromium de Playwright.
+                for canal in (['chrome', 'msedge'] if os.name == 'nt' else []):
+                    try:
+                        self._browser = self._pw.chromium.launch(channel=canal, headless=True)
+                        log.info(f'  Navegador: {canal} instalado en el equipo')
+                        break
+                    except Exception as e:
+                        log.info(f'  No se pudo abrir {canal}: {e.__class__.__name__}')
+                if self._browser is None:
+                    extra = ['--with-deps'] if os.name != 'nt' else []
+                    subprocess.check_call([sys.executable, '-m', 'playwright', 'install'] + extra + ['chromium'], stdout=subprocess.DEVNULL)
+                    self._browser = self._pw.chromium.launch(headless=True, args=['--no-sandbox'])
+                    log.info('  Navegador: Chromium de Playwright')
+                self._contexto = self._browser.new_context(locale='es-SV', viewport={'width': 1366, 'height': 900})
+                self.navegador = self._contexto.new_page()
             except Exception as e:
                 self.navegador_fallo, self.grave = (True, True)
                 self.ultimo_error = f'bloqueo del sitio y el navegador no pudo iniciar ({e.__class__.__name__})'
@@ -53,9 +67,12 @@ class Descargador:
                 return None
         self.navegador.goto(url, wait_until='domcontentloaded', timeout=60000)
         try:
-            self.navegador.wait_for_selector('li.item-producto', timeout=20000)
+            self.navegador.wait_for_selector('li.item-producto', timeout=30000)
         except Exception:
-            pass
+            try:
+                self.navegador.wait_for_load_state('networkidle', timeout=15000)
+            except Exception:
+                pass
         return self.navegador.content()
 
     def html(self, url: str) -> Optional[str]:
@@ -163,7 +180,7 @@ def sumar(total: dict, r: dict):
             total.setdefault('muestra_errores', []).extend(v[:5 - len(total.get('muestra_errores', []))])
 
 def main():
-    log.info(f'PricePal — Scraper Súper Selectos v1.2  |  {datetime.now():%Y-%m-%d %H:%M}  |  MODO_PRUEBA={MODO_PRUEBA}')
+    log.info(f'PricePal — Scraper Súper Selectos v1.3  |  {datetime.now():%Y-%m-%d %H:%M}  |  MODO_PRUEBA={MODO_PRUEBA}')
     base = Base() if GUARDAR_EN_SUPABASE else None
     corrida = base.rpc('iniciar_corrida', {'p_cadena': CADENA_ID}) if base else None
     web = Descargador()
@@ -219,6 +236,10 @@ def main():
                     titulo = soup.title.get_text().strip()[:80] if soup.title else 'sin título'
                     log.warning(f'    {nombre_depto}: la página 1 no trajo productos (título: "{titulo}", {len(html)} caracteres) — posible cambio del sitio o bloqueo')
                     sin_productos.append(nombre_depto)
+                    if len(sin_productos) == 1:
+                        with open(f'diagnostico_{CADENA_ID}.html', 'w', encoding='utf-8') as f:
+                            f.write(html)
+                        log.info(f'    Copia de la página guardada en diagnostico_{CADENA_ID}.html para revisarla')
                 for it in leidos_pagina:
                     if it['sku'] not in vistos and it['precio']:
                         vistos.add(it['sku'])
